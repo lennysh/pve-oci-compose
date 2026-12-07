@@ -3,3 +3,4 @@ ignore_*
 __pycache__/
 .pytest_cache/
 stacks/
+**/*.sync-conflict-*.py
