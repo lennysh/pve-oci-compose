@@ -122,7 +122,7 @@ The file is YAML with a single top-level mapping.
 | `start`, `startup`, `hookscript` | optional | **`pct --start`**, **`--startup`**, **`--hookscript`** (e.g. `local:snippets/hook.sh`). Booleans/ints follow the same rules as **`onboot`**. |
 | `protection`, `ha_managed`, `ignore_unpack_errors`, `pct_debug` | optional | **`pct --protection`**, **`--ha-managed`**, **`--ignore-unpack-errors`**, **`--debug`** (`pct_debug` in YAML to avoid a generic `debug` key). |
 | `cmode`, `console`, `tty`, `bwlimit` | optional | **`pct --cmode`**, **`--console`**, **`--tty`**, **`--bwlimit`**. |
-| `lxc_dev` | optional | List of device specs → **`--dev0`**, **`--dev1`**, … in list order (see **`pct(1)`** / **`--dev[n]`**). |
+| `lxc_dev` | optional | List of device specs → **`--dev0`**, **`--dev1`**, … in list order: `PATH[,gid=N][,uid=N][,mode=0660][,deny-write=1]` (see **`pct(1)`** / **`--dev[n]`**). For an Intel iGPU see [GPU passthrough](#gpu-passthrough-intel-igpu--va-api). |
 | `unused_disks` | optional | List of volume specs → **`--unused0`**, … (advanced; see Proxmox docs). |
 | `unprivileged`, `onboot` | optional | YAML booleans or integers; mapped to `pct` flags on create. Default **`1`** in **`compose.example.yaml`**. **`unprivileged: 0`** works despite a Proxmox OCI bug — see [Privileged containers](#privileged-containers-unprivileged-0). |
 | `mounts` | optional | List of strings **`STORAGE:GiB:/absolute/path-in-CT`** or **`STORAGE:GiB:/path:extra`** where **`extra`** is comma-separated **`pct`** `mp` flags (fourth **`:`** field: the first **`:`** after the path starts **`extra`**). The path itself must not contain **`:`**. If **`extra`** does not include **`backup=`**, **`backup=1`** is appended so **vzdump** includes the volume by default; use **`…:backup=0`** to exclude. **`bind_mounts`** stay full strings (set **`backup=`** yourself if needed). |
@@ -288,6 +288,91 @@ Cost: one extra copy of the (fresh) rootfs — about 20–30 s for a small image
 **Upstream status:** fixed in a [pve-devel patch (Nov 2025)](https://lore.proxmox.com/pve-devel/20251125141922.165771-1-f.schauer@proxmox.com/), not yet in released packages as of `pve-container` 6.1.24 ([forum report](https://forum.proxmox.com/threads/proxmox-virtual-environment-9-1-available.176255/post-818600), [independent analysis](https://github.com/bpg/terraform-provider-proxmox/issues/2513)). No change is needed here when it lands — step 1 starts succeeding.
 
 **Existing unprivileged CTs** are not converted by changing `unprivileged:` in compose (create-only setting, like Proxmox itself). To switch one, recreate it, or convert it once by hand with the same vzdump → `pct restore --unprivileged 0` sequence.
+
+## GPU passthrough (Intel iGPU / VA-API)
+
+Hardware video decode/encode (VA-API / Quick Sync) needs the host's render node **`/dev/dri/renderD128`** inside the CT, owned by a group the **app's user** belongs to. Proxmox's native device passthrough (**`devN`**, compose **`lxc_dev`**) does this in one line — no `lxc.cgroup2.devices.allow` or `lxc.mount.entry` lines needed. Tested on `lcspveh03` (Intel UHD 630) with an **unprivileged** Debian 13 CT: a non-root user in the CT's `render` group ran `vainfo` successfully and the Intel iHD driver listed its VA-API profiles.
+
+**The GID is per container — never copy it.** `gid=` in a `devN` spec is the group **inside the CT** the device node gets. Every image numbers its `render` group differently, and none of them has to match the host:
+
+| Where | `render` GID |
+|-------|--------------|
+| Host `lcspveh03` (`/dev/dri/renderD128`) | 104 |
+| Debian 13 test CT | 992 |
+| Plex (CT 131) | 107 |
+| Jellyfin (CT 138) | 108 |
+
+These are examples only — look the value up for each CT.
+
+### 1. Find the CT's `render` GID
+
+With the CT running:
+
+```bash
+pct exec <vmid> -- getent group render          # e.g.  render:x:108:jellyfin   → GID 108
+```
+
+Many OCI images have no `getent` (or no shell at all). Read the CT's group file from the host instead — works for any image:
+
+```bash
+grep '^render:' /proc/$(lxc-info -n <vmid> -p -H)/root/etc/group
+```
+
+For a CT that does not exist yet: create it first (without the device), look the GID up, then add the device (step 2). **No `render` group in the image?** Pick a GID (e.g. one not used in the CT's `/etc/group`), use it for the device, and add the app's user to that numeric group (step 3).
+
+### 2. Give the CT the device
+
+Compose (applied when **apply** creates the CT):
+
+```yaml
+    lxc_dev:
+      - "/dev/dri/renderD128,gid=108"   # 108 = this CT's render GID from step 1
+```
+
+`lxc_dev` is **create-only** (like most settings). For an existing CT, set it with Proxmox and keep compose in sync — `plan` reports a mismatch as config drift:
+
+```bash
+pct set <vmid> --dev0 /dev/dri/renderD128,gid=108
+pct reboot <vmid>        # if the CT is running and /dev/dri/renderD128 does not show up inside it yet
+```
+
+### 3. Make sure the app's user is in that group
+
+- **App runs as root** inside the CT: nothing to do.
+- **App runs as its own user** (most images): that user needs the group. Many images handle it if the GID matches an existing group the user is already in (e.g. Jellyfin's `jellyfin` user is a member of `render`). Otherwise add it at startup. For **linuxserver.io-style** images (s6 init, user **`abc`**), an init script injected with **`rootfs_files`** does it — it reads the GID from the device itself, so it keeps working if the GID changes (from `stacks/compose-media-tools.yaml`, Tdarr):
+
+  ```yaml
+      rootfs_files:
+        - path: /custom-cont-init.d/10-render-group
+          mode: "755"
+          on_refresh: true          # rootfs is replaced on refresh — re-inject every time
+          content: |
+            #!/usr/bin/with-contenv bash
+            set -e
+            render_gid="$(stat -c '%g' /dev/dri/renderD128)"
+            if ! getent group "$render_gid" >/dev/null; then
+              groupadd --gid "$render_gid" "app-render-$render_gid"
+            fi
+            render_group="$(getent group "$render_gid" | cut -d: -f1)"
+            usermod --append --groups "$render_group" abc
+  ```
+
+  Other images: check their docs for a supplementary-group option (e.g. a `PGID`-style env var or a group list) — the user must end up in the device's numeric group.
+
+### 4. Verify
+
+```bash
+pct exec <vmid> -- ls -ln /dev/dri                  # renderD128 owned by the GID from step 1
+pct exec <vmid> -- id <app-user>                    # that GID is in the user's groups
+pct exec <vmid> -- su -s /bin/sh <app-user> -c 'vainfo --display drm --device /dev/dri/renderD128'
+```
+
+`vainfo` (package `vainfo` / `libva-utils`) is not in most app images; if it is missing, check the app's own hardware-acceleration test or logs instead.
+
+### Notes
+
+- Only **`renderD128`** is needed for VA-API / Quick Sync. Pass **`/dev/dri/cardN`** too only if an app explicitly requires it (check the host's `ls -l /dev/dri` — the card number differs between hosts).
+- Plex and Jellyfin here are **privileged** CTs that bind-mount all of `/dev/dri` with `lxc.mount.entry`. That still works; `devN` works for privileged CTs too. Switching an existing CT to unprivileged is not a setting toggle (`unprivileged` is create-only) — recreate it, then follow the steps above.
 
 ## Help
 

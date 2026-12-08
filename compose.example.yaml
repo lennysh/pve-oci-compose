@@ -138,8 +138,9 @@ services:
     # bwlimit: 12500
 
     # --- Devices / unused volumes ---
-    # lxc_dev:
-    #   - "path=/dev/net/tun,mp=/dev/net/tun"
+    # lxc_dev:                               # pct --devN: PATH[,gid=N][,uid=N][,mode=0660][,deny-write=1]
+    #   - "/dev/net/tun"
+    #   - "/dev/dri/renderD128,gid=108"      # Intel iGPU (VA-API): gid = the CT's own render GID — see README
     # unused_disks:
     #   - "local-zfs:vm-999-disk-0"
 
